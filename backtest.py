@@ -29,17 +29,8 @@ def technical(d):
     lo=d.Low.shift(2).where(d.Low.shift(2)==d.Low.rolling(5).min()).ffill()
     above=c.gt(ma.max(axis=1)) & ma.notna().all(axis=1)
     below=c.lt(ma.min(axis=1)) & ma.notna().all(axis=1)
-    state=0; armed=0; out=[]
-    for i in range(len(d)):
-        a=bool(above.iloc[i]); b=bool(below.iloc[i])
-        if not ((state==1 and a and rsi.iloc[i]>50) or (state==-1 and b and rsi.iloc[i]<50)): state=0
-        if not ((armed==1 and a) or (armed==-1 and b)): armed=0
-        if i and armed==1 and a and rsi.iloc[i]>50 and c.iloc[i]>hi.iloc[i-1] and c.iloc[i-1]<=hi.iloc[i-1]: state=1
-        if i and armed==-1 and b and rsi.iloc[i]<50 and c.iloc[i]<lo.iloc[i-1] and c.iloc[i-1]>=lo.iloc[i-1]: state=-1
-        if i and a and not above.iloc[i-1]: armed=1
-        if i and b and not below.iloc[i-1]: armed=-1
-        out.append(state)
-    return pd.DataFrame({'state':out,'low':lo,'high':hi},index=d.index)
+    state=np.where(above & (rsi>50),1,np.where(below & (rsi<50),-1,0))
+    return pd.DataFrame({'state':state,'low':lo,'high':hi},index=d.index)
 
 def alerts(p,n):
     r=np.log(p).diff()
@@ -61,10 +52,11 @@ def alerts(p,n):
 
 def render():
     st.header('BACKTEST multi-timeframes')
-    st.caption('Prototype exploratoire • W/D/H1/M15 • pivots 2+2 confirmés • données continues Yahoo')
+    st.caption('Prototype exploratoire • W/D/H1/M15 • sans BOS • pivots 2+2 pour SL uniquement • données continues Yahoo')
     capital=st.number_input('Capital initial USD',min_value=1000,value=100000,step=1000)
     fee=st.number_input('Commission aller-retour par contrat USD',min_value=0.,value=5.)
     n=st.slider('Fenêtre divergence M15',30,120,60,key='bt_n')
+    expiry=st.number_input('Validité divergence (bougies M15)',min_value=1,max_value=2000,value=96)
     if not st.button('Lancer le backtest'): return
     try:
         with st.spinner('Téléchargement des cinq futures...'):
@@ -75,7 +67,8 @@ def render():
             tech={}
             for s in SYMS:
                 daily=bars(s,'1d','10y')
-                weekly=daily.resample('W-SUN').agg({'Open':'first','High':'max','Low':'min','Close':'last'}).dropna()
+                weekly=daily.resample('W-SUN',label='right',closed='right').agg({'Open':'first','High':'max','Low':'min','Close':'last'}).dropna()
+                weekly.index=weekly.index+pd.Timedelta(days=1)
                 weekly=weekly.loc[:pd.Timestamp.now(tz='UTC')]
                 h=bars(s,'1h','730d')
                 if min(len(weekly),len(daily),len(h),len(m[s]))<201: raise ValueError('Historique SMA200 insuffisant : '+s)
@@ -84,8 +77,22 @@ def render():
                     t[name]=technical(d).state.reindex(p.index,method='ffill')
                 tech[s]=t
         equity=float(capital); trades=[]; pos=None; pending=None
+        waiting={}; diag={s:{k:0 for k in ['Alertes','W manquant','D manquant','H1 manquant','M15 manquant','Alignés','Expirés','SL invalide','Capital insuffisant','Entrées']} for s in SYMS}
         for i in range(1,len(p)):
             ts=p.index[i]
+            for s in SYMS:
+                side=int(sig[s].iloc[i])
+                if side:
+                    diag[s]['Alertes']+=1
+                    waiting[s]=(side,i)
+                if s in waiting:
+                    side,start=waiting[s]
+                    if i-start>=expiry:
+                        diag[s]['Expirés']+=1; del waiting[s]; continue
+                    t=tech[s].iloc[i]
+                    for k,label in [('W','W'),('D','D'),('H1','H1'),('state','M15')]:
+                        if t[k]!=side: diag[s][label+' manquant']+=1
+                    if all(t[k]==side for k in ['state','W','D','H1']): diag[s]['Alignés']+=1
             if pos:
                 s,side,entry,stop,target,qty,opened=pos
                 bar=m[s].loc[ts]; mult,tick=SPEC[s]
@@ -107,7 +114,9 @@ def render():
                 risk=(entry-stop)*side
                 if np.isfinite(risk) and risk>0:
                     qty=int(max(0,equity*.005)//(risk*mult+fee+tick*mult))
+                    if not qty: diag[s]['Capital insuffisant']+=1
                     if qty:
+                        diag[s]['Entrées']+=1
                         target=entry+side*2*risk
                         pos=(s,side,entry,stop,target,qty,ts)
                         # conservative same-bar stop first
@@ -117,14 +126,19 @@ def render():
                             price=(stop if hitstop else target)-side*tick
                             pnl=(price-entry)*side*mult*qty-fee*qty
                             equity+=pnl; trades.append({'Future':s,'Entrée':ts,'Sortie':ts,'Sens':side,'PnL USD':pnl,'Capital':equity}); pos=None
+                else: diag[s]['SL invalide']+=1
                 continue
             for s in SYMS:
-                side=int(sig[s].iloc[i])
+                if s not in waiting: continue
+                side,start=waiting[s]
                 t=tech[s].iloc[i]
-                if side and all(t[k]==side for k in ['state','W','D','H1']):
-                    pending=(s,side,t.low if side==1 else t.high); break
+                if all(t[k]==side for k in ['state','W','D','H1']):
+                    pending=(s,side,t.low if side==1 else t.high); del waiting[s]; break
         st.write('Période commune',str(p.index[0]),str(p.index[-1]))
         st.write('Alertes brutes par future',sig.ne(0).sum())
+        st.subheader('Diagnostic des confirmations')
+        st.caption('Confirmations manquantes et alignements comptés par bougie en attente, non par alerte unique.')
+        st.dataframe(pd.DataFrame(diag).T)
         st.write('Trades clôturés',len(trades))
         if pos: st.warning('Une position ouverte en fin de période est exclue des résultats.')
         if not trades: st.info('Aucun trade clôturé avec ces conditions et ce capital.'); return
