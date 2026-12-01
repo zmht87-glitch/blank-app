@@ -30,7 +30,17 @@ if len(p.columns)!=5:
 st.write('Dernières observations UTC',pd.DataFrame({'Date':{c:p[c].last_valid_index() for c in p}}))
 p=p.dropna(); r=np.log(p).diff().dropna()
 if len(r)<2*n+2: st.error('Historique commun insuffisant'); st.stop()
-st.line_chart(p.tail(n).div(p.tail(n).iloc[0]).mul(100))
+import altair as alt
+chart_data = p.tail(n).div(p.tail(n).iloc[0]).mul(100)
+chart_data.index.name = 'Date'
+chart_data = chart_data.reset_index().melt(id_vars='Date', var_name='Future', value_name='Base100')
+chart = alt.Chart(chart_data).mark_line().encode(
+    x=alt.X('Date:T', title=None),
+    y=alt.Y('Base100:Q', title='Base 100', scale=alt.Scale(zero=False)),
+    color=alt.Color('Future:N', legend=alt.Legend(orient='bottom')),
+    tooltip=['Date:T', 'Future:N', alt.Tooltip('Base100:Q', format='.3f')]
+).properties(height=320).interactive()
+st.altair_chart(chart, use_container_width=True)
 st.subheader('Corrélations des rendements'); st.dataframe(r.tail(n).corr().round(2))
 rows=[]
 for a,b in combinations(r.columns,2):
