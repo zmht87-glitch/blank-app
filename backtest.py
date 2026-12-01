@@ -32,7 +32,7 @@ def technical(d):
     state=np.where(above & (rsi>50),1,np.where(below & (rsi<50),-1,0))
     return pd.DataFrame({'state':state,'low':lo,'high':hi},index=d.index)
 
-def alerts(p,n):
+def alerts(p,n,min_lag=.3,min_gap=.1):
     r=np.log(p).diff()
     result=pd.DataFrame(0,index=p.index,columns=p.columns)
     for a in p:
@@ -46,7 +46,7 @@ def alerts(p,n):
             rho=x.rolling(n).corr(y).shift(1)
             ab=x.shift(1).rolling(n).corr(y).shift(1).abs()
             ba=y.shift(1).rolling(n).corr(x).shift(1).abs()
-            valid=(rho.abs()>=.6)&(ab>=.3)&(ab-ba>=.1)
+            valid=(rho.abs()>=.6)&(ab>=min_lag)&(ab-ba>=min_gap)
             result[b]+=np.where(valid&(z<=-2),1,np.where(valid&(z>=2),-1,0))
     return np.sign(result)
 
@@ -76,6 +76,28 @@ def render():
                 for name,d in [('W',weekly),('D',daily),('H1',h)]:
                     t[name]=technical(d).state.reindex(p.index,method='ffill')
                 tech[s]=t
+        st.subheader('Comparaison des filtres statistiques')
+        comparisons=[]
+        for label,lag,gap in [('Original',.3,.1),('Sans seuil retard',0.,.1),('Sans seuil écart',.3,0.),('Sans les deux seuils',0.,0.)]:
+            test=alerts(p,n,lag,gap)
+            for s in SYMS:
+                active=0; start=-expiry; count=0; confirmed=0; expired=0; replaced=0
+                t=tech[s]
+                for i,side in enumerate(test[s].to_numpy()):
+                    if active and i-start>=expiry:
+                        expired+=1; active=0
+                    if side:
+                        count+=1
+                        if active: replaced+=1
+                        active=int(side); start=i
+                    if active and all(t[k].iloc[i]==active for k in ['state','W','D','H1']):
+                        confirmed+=1; active=0
+                comparisons.append({'Test':label,'Future':s,'Alertes':count,'Confirmées':confirmed,'Expirées':expired,'Remplacées':replaced,'En attente':int(bool(active))})
+        comparison=pd.DataFrame(comparisons)
+        st.dataframe(comparison.groupby('Test',sort=False)[['Alertes','Confirmées','Expirées','Remplacées','En attente']].sum())
+        with st.expander('Détail par future'):
+            st.dataframe(comparison,hide_index=True)
+        st.caption('Tests diagnostiques uniquement : confirmations SMA/RSI sur les quatre unités, sans simulation des ordres ni contrainte de capital. Les trades ci-dessous utilisent exclusivement les seuils originaux.')
         equity=float(capital); trades=[]; pos=None; pending=None
         waiting={}; diag={s:{k:0 for k in ['Alertes','W manquant','D manquant','H1 manquant','M15 manquant','Alignés','Expirés','SL invalide','Capital insuffisant','Entrées']} for s in SYMS}
         for i in range(1,len(p)):
