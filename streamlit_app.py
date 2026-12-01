@@ -5,6 +5,10 @@ import numpy as np
 from itertools import combinations
 st.set_page_config(page_title='NJOASOA Intermarket',layout='wide')
 st.title('NJOASOA Intermarket Futures')
+if st.sidebar.radio('Module', ['SCREENER', 'BACKTEST']) == 'BACKTEST':
+    from backtest import render
+    render()
+    st.stop()
 tf=st.selectbox('Unité de temps',['M15','H1','H4','Daily'],index=1)
 n=st.slider('Fenêtre statistique (bougies)',30,120,60)
 if st.button('Actualiser'): st.cache_data.clear()
